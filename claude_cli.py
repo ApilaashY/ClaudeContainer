@@ -1,6 +1,7 @@
 """Run the Claude Code CLI and read its streaming JSON output."""
 
 import json
+import os
 import subprocess
 import threading
 from collections.abc import Iterable, Iterator
@@ -25,7 +26,8 @@ class ClaudeError(RuntimeError):
 
 
 def run_claude(
-    stdin: str, extra_args: Iterable[str] = (), cwd: str | None = None
+    stdin: str, extra_args: Iterable[str] = (), cwd: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> Iterator[dict]:
     """Run the CLI once, yielding its JSON messages; the last is the result.
 
@@ -38,6 +40,7 @@ def run_claude(
         text=True,
         encoding="utf-8",
         cwd=cwd,
+        env={**os.environ, **(extra_env or {})},
     ) as proc:
         # Don't let a hung CLI process live forever.
         watchdog = threading.Timer(TIMEOUT_SECONDS, proc.kill)

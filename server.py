@@ -48,13 +48,23 @@ EFFORTS = {"none": "low", "minimal": "low", "low": "low", "medium": "medium",
 FINISH_REASONS = {"max_tokens": "length", "refusal": "content_filter"}
 
 # Features that would change the shape or meaning of the answer are refused.
-UNSUPPORTED = ["tools", "functions", "logprobs", "top_logprobs", "audio", "suffix", "echo",
+UNSUPPORTED = ["functions", "logprobs", "top_logprobs", "audio", "suffix", "echo",
                "background", "conversation", "web_search_options"]
 # Tuning knobs the CLI doesn't have are accepted, ignored and logged.
 IGNORED = ["temperature", "top_p", "frequency_penalty", "presence_penalty", "logit_bias",
            "seed", "max_tokens", "max_completion_tokens", "max_output_tokens"]
 
 MAX_STORED_RESPONSES = 1000
+
+# Client tools reach the CLI through an MCP server (tool_stub.py), which prefixes their names.
+TOOL_STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tool_stub.py")
+TOOL_PREFIX = "mcp__client__"
+MAX_TOOL_DESCRIPTION = 2000  # the CLI cuts longer ones short
+TOOL_ENV = {
+    "ENABLE_TOOL_SEARCH": "false",  # show Claude every tool up front
+    "MCP_CONNECTION_NONBLOCKING": "false",  # wait for the tools before starting
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+}
 
 app = Flask(__name__)
 app.json.sort_keys = False
@@ -118,11 +128,11 @@ def check_key():
 
 # ---------------------------------------------------------------- request parsing
 
-def read_body() -> dict:
+def read_body(allow_tools=False) -> dict:
     body = request.get_json()
     if not isinstance(body, dict):
         raise ApiError("The request body must be a JSON object.")
-    for name in UNSUPPORTED:
+    for name in UNSUPPORTED + ([] if allow_tools else ["tools"]):
         if body.get(name):
             raise ApiError(f"'{name}' is not supported by this server.", param=name,
                            code="unsupported_parameter")
@@ -178,6 +188,64 @@ def parse_content(content) -> list[dict]:
     return blocks
 
 
+def escape_tags(text: str) -> str:
+    """Stop text from outside (a web page, a file) from faking the transcript's own tags."""
+    return re.sub(r"<(?=/?(?:message|tool_call|tool_result)\b)", "&lt;", text)
+
+
+def parse_tool_calls(calls) -> list[dict]:
+    """Turn an assistant message's earlier tool calls into transcript text."""
+    blocks = []
+    for call in calls or []:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            raise ApiError("Only function tool calls are supported.", param="messages")
+        blocks.append({"type": "text", "text":
+                       f'<tool_call id="{call.get("id")}" name="{function.get("name")}">'
+                       f'{escape_tags(str(function.get("arguments") or "{}"))}</tool_call>'})
+    return blocks
+
+
+def parse_tool_result(item) -> list[dict]:
+    blocks = [{**b, "text": escape_tags(b["text"])} if b["type"] == "text" else b
+              for b in parse_content(item.get("content"))]
+    return [{"type": "text", "text": f'<tool_result id="{item.get("tool_call_id")}">'},
+            *blocks, {"type": "text", "text": "</tool_result>"}]
+
+
+def parse_tools(body) -> tuple[list[dict], str]:
+    """Return the client's tools in MCP form and an instruction for its tool_choice."""
+    tools, given = [], body.get("tools") or []
+    if not isinstance(given, list):
+        raise ApiError("'tools' must be an array.", param="tools")
+    for tool in given:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if not isinstance(function, dict) or tool.get("type") != "function":
+            raise ApiError("Only tools of type 'function' are supported.", param="tools")
+        name, parameters = function.get("name"), function.get("parameters") or {}
+        if not isinstance(name, str) or not re.fullmatch(r"[\w-]{1,64}", name, re.ASCII):
+            raise ApiError(f"Invalid tool name: {name!r}.", param="tools")
+        if not isinstance(parameters, dict):
+            raise ApiError(f"The parameters of tool '{name}' must be an object.", param="tools")
+        tools.append({"name": name, "description": function.get("description") or "",
+                      "inputSchema": {"properties": {}, **parameters, "type": "object"}})
+
+    choice = body.get("tool_choice") or "auto"
+    if choice == "none":
+        return [], ""
+    if choice == "auto":
+        return tools, ""
+    # The CLI can't force a tool call, so these are requests to Claude, not guarantees.
+    if choice == "required":
+        return tools, "You must call at least one tool in this reply."
+    function = choice.get("function") if isinstance(choice, dict) else None
+    name = function.get("name") if isinstance(function, dict) else None
+    if name not in [tool["name"] for tool in tools]:
+        raise ApiError("Unsupported or invalid tool_choice.", param="tool_choice")
+    return ([tool for tool in tools if tool["name"] == name],
+            f"You must call the tool {TOOL_PREFIX}{name} in this reply.")
+
+
 def parse_messages(items, param) -> list[tuple[str, list]]:
     """Return the conversation as (role, blocks) pairs."""
     if not isinstance(items, list) or not items:
@@ -189,10 +257,16 @@ def parse_messages(items, param) -> list[tuple[str, list]]:
         if item.get("type") == "reasoning":
             continue
         role = {"developer": "system"}.get(item.get("role"), item.get("role"))
+        if role == "tool" and param == "messages":
+            messages.append((role, parse_tool_result(item)))
+            continue
         if item.get("type", "message") != "message" or role not in ("system", "user", "assistant"):
             raise ApiError(f"Unsupported entry in '{param}': "
                            f"type={item.get('type')!r}, role={item.get('role')!r}.", param=param)
-        messages.append((role, parse_content(item.get("content"))))
+        blocks = parse_content(item.get("content"))
+        if role == "assistant":
+            blocks += parse_tool_calls(item.get("tool_calls"))
+        messages.append((role, blocks))
     return messages
 
 
@@ -220,6 +294,10 @@ class Generation:
     effort: str | None = None
     format: tuple = ("text", None)
     stop: list = field(default_factory=list)
+    tools: list = field(default_factory=list)  # in MCP form, see parse_tools
+    tool_instruction: str = ""
+    parallel_tool_calls: bool = True
+    tool_calls: list = field(default_factory=list)
     finish_reason: str = "stop"
     prompt_tokens: int = 0
     cached_tokens: int = 0
@@ -248,11 +326,21 @@ class Generation:
         if self.format[0] == "json_object":
             system.append("Reply with a single valid JSON object and nothing else: "
                           "no commentary and no code fences.")
+        if self.tools:
+            system.append(f"Your tools' names start with {TOOL_PREFIX}; these instructions and the "
+                          "conversation may leave that prefix out. " + self.tool_instruction)
+            system += [f"Full description of the tool {TOOL_PREFIX}{tool['name']}, which is cut "
+                       f"short in the tool list:\n{tool['description']}" for tool in self.tools
+                       if len(tool["description"]) > MAX_TOOL_DESCRIPTION]
         if len(turns) == 1 and turns[0][0] == "user":
             content = turns[0][1]
         else:
             system.append("The user turn holds the conversation so far, with each message in a "
                           "<message> tag. Write only the assistant's next message, without tags.")
+            if any(role == "tool" for role, _ in turns) or self.tools:
+                system.append("<tool_call> and <tool_result> tags record tool calls that already "
+                              "ran and what they returned. Never write these tags yourself: to "
+                              "use a tool, make a real tool call.")
             content = []
             for role, blocks in turns:
                 content.append({"type": "text", "text": f'<message role="{role}">'})
@@ -281,6 +369,7 @@ class Generation:
                 buffer = buffer[cut:]
         if stopped:
             self.finish_reason = "stop"
+            self.tool_calls = []  # they came after the stop sequence
         if buffer:
             yield buffer
 
@@ -297,16 +386,23 @@ class Generation:
                 f"--system-prompt-file={system_file}",
                 "--input-format=stream-json",
                 "--no-session-persistence",
-                # Plain model only: no tools, MCP servers, hooks, skills or CLAUDE.md.
-                "--tools=", "--strict-mcp-config", "--safe-mode",
+                # Plain model only: no built-in tools, other MCP servers, hooks or skills.
+                "--tools=", "--strict-mcp-config",
+                # Safe mode would turn off the client's tools as well.
+                "--restricted" if self.tools else "--safe-mode",
             ]
+            if self.tools:
+                args.append(f"--mcp-config={self._write_tools(workdir)}")
             if self.effort:
                 args.append(f"--effort={EFFORTS[self.effort]}")
             if schema:
                 args.append(f"--json-schema={json.dumps(schema)}")
             turn = {"type": "user", "message": {"role": "user", "content": content}}
-            with contextlib.closing(run_claude(json.dumps(turn) + "\n", args, workdir)) as run:
+            with contextlib.closing(run_claude(json.dumps(turn) + "\n", args, workdir,
+                                               TOOL_ENV if self.tools else None)) as run:
                 for message in run:
+                    if self.tools and self._read_tool_calls(message):
+                        return  # the client runs the tools, so stop the CLI here
                     if message["type"] == "result":
                         self._finish(message)
                         if schema:
@@ -315,6 +411,42 @@ class Generation:
                             yield json.dumps(message["structured_output"], ensure_ascii=False)
                     elif not schema and (text := text_delta(message)):
                         yield text
+
+    def _write_tools(self, workdir: str) -> str:
+        """Write the files that give the CLI the client's tools; return the config's path."""
+        tools_file = os.path.join(workdir, "tools.json")
+        config_file = os.path.join(workdir, "mcp.json")
+        with open(tools_file, "w", encoding="utf-8") as file:
+            json.dump(self.tools, file)
+        with open(config_file, "w", encoding="utf-8") as file:
+            json.dump({"mcpServers": {"client": {
+                "command": sys.executable, "args": [TOOL_STUB, tools_file]}}}, file)
+        return config_file
+
+    def _read_tool_calls(self, message: dict) -> bool:
+        """Collect tool calls from a CLI message; True once Claude is waiting for results."""
+        if message["type"] == "system" and message.get("subtype") == "init":
+            loaded = message.get("tools", [])
+            missing = [t["name"] for t in self.tools if TOOL_PREFIX + t["name"] not in loaded]
+            if len(missing) == len(self.tools):
+                raise ClaudeError("The claude CLI did not load the request's tools.")
+            if missing:
+                app.logger.warning("Tools not loaded by the CLI: %s", ", ".join(missing))
+        elif message["type"] == "assistant":
+            for block in message["message"]["content"]:
+                if block["type"] == "tool_use" and block["name"].startswith(TOOL_PREFIX):
+                    if self.tool_calls and not self.parallel_tool_calls:
+                        continue
+                    self.tool_calls.append({"id": block["id"], "type": "function", "function": {
+                        "name": block["name"].removeprefix(TOOL_PREFIX),
+                        "arguments": json.dumps(block["input"], ensure_ascii=False)}})
+        elif message["type"] == "stream_event" and self.tool_calls:
+            event = message["event"]
+            if event["type"] == "message_delta" and event["delta"].get("stop_reason") == "tool_use":
+                self._finish({"usage": event.get("usage", {})})
+                self.finish_reason = "tool_calls"
+                return True
+        return False
 
     def _finish(self, result: dict):
         usage = result.get("usage", {})
@@ -374,13 +506,17 @@ def completion_usage(gen: Generation) -> dict:
 
 @app.post("/v1/chat/completions")
 def chat_completions():
-    body = read_body()
+    body = read_body(allow_tools=True)
+    tools, tool_instruction = parse_tools(body)
     gen = Generation(
         model=check_model(body.get("model")),
         messages=parse_messages(body.get("messages"), "messages"),
         effort=body.get("reasoning_effort"),
         format=parse_format(body.get("response_format")),
         stop=body.get("stop"),
+        tools=tools,
+        tool_instruction=tool_instruction,
+        parallel_tool_calls=body.get("parallel_tool_calls") is not False,
     )
     base = {"id": new_id("chatcmpl-"), "created": int(time.time()), "model": gen.model}
 
@@ -393,10 +529,14 @@ def chat_completions():
                     "choices": [choice(finish_reason, delta=delta)]}
         return stream_completion(
             gen, body, chunk({"role": "assistant", "content": ""}),
-            lambda text: chunk({"content": text}), lambda: chunk({}, gen.finish_reason))
+            lambda text: chunk({"content": text}), lambda: chunk({}, gen.finish_reason),
+            lambda: [chunk({"tool_calls": [{"index": index, **call}]})
+                     for index, call in enumerate(gen.tool_calls)])
 
-    message = {"role": "assistant", "content": "".join(gen.text()), "refusal": None,
-               "annotations": []}
+    text = "".join(gen.text())
+    message = {"role": "assistant", "content": text, "refusal": None, "annotations": []}
+    if gen.tool_calls:
+        message.update(content=text or None, tool_calls=gen.tool_calls)
     return jsonify({**base, "object": "chat.completion",
                     "choices": [choice(gen.finish_reason, message=message)],
                     "usage": completion_usage(gen)})
@@ -432,7 +572,7 @@ def completions():
     return jsonify({**completion(text, gen.finish_reason), "usage": completion_usage(gen)})
 
 
-def stream_completion(gen, body, opening, make_chunk, make_last) -> Response:
+def stream_completion(gen, body, opening, make_chunk, make_last, make_tools=list) -> Response:
     pieces = start(gen)
 
     def events():
@@ -444,6 +584,8 @@ def stream_completion(gen, body, opening, make_chunk, make_last) -> Response:
         except ClaudeError as error:
             yield f"data: {json.dumps({'error': from_claude_error(error).body})}\n\n"
             return
+        for chunk in make_tools():
+            yield f"data: {json.dumps(chunk)}\n\n"
         last = make_last()
         yield f"data: {json.dumps(last)}\n\n"
         if (body.get("stream_options") or {}).get("include_usage"):

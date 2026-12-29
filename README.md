@@ -47,7 +47,7 @@ The key is **not** an Anthropic API key. It is a password you make up, and it on
    docker run --rm --env-file .env -p 127.0.0.1:8000:8000 claude-container
    ```
 
-The API is now at `http://localhost:8000/v1`. Press Ctrl+C to stop it.
+The API is now at `http://localhost:8000/v1`. `run.sh` runs it in the background: see its logs with `docker logs -f claude-container` and stop it with `docker stop claude-container`. If you ran the steps yourself, press Ctrl+C to stop it.
 
 ## Usage
 
@@ -95,16 +95,17 @@ Other OpenAI-compatible tools should work if they let you set the base URL and s
 
 `/v1/models` lists `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6` and `claude-haiku-5-5`. Any other `claude-...` name is passed on to the CLI. What you can use depends on your plan.
 
-**Supported:** system prompts, multi-turn conversations, image input (URL or base64), reasoning effort, JSON mode and JSON schemas. Stop sequences work on the two completions endpoints.
+**Supported:** system prompts, multi-turn conversations, tool (function) calling on `/v1/chat/completions`, image input (URL or base64), reasoning effort, JSON mode and JSON schemas. Stop sequences work on the two completions endpoints.
 
 **Accepted but ignored** (logged as a warning): `temperature`, `top_p`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `seed`, `max_tokens`, `max_completion_tokens`, `max_output_tokens`.
 
-**Rejected with an error:** tool and function calling, log probabilities, audio, `n` above 1, background responses, web search options and prompt templates.
+**Rejected with an error:** tools on the other endpoints, the legacy `functions` parameter, log probabilities, audio, `n` above 1, background responses, web search options and prompt templates.
 
 ### Good to know
 
 - Each request starts a new `claude` process, so expect some extra delay. A run is stopped after 10 minutes.
 - Claude Code's own tools, MCP servers, hooks and skills are turned off, so requests can't run commands or edit files.
+- Tools you send with a request are described to Claude, but never run here: the calls are returned for your program to run. `tool_choice` values that force a call are passed on as an instruction, so Claude may occasionally not follow them. When streaming, each tool call arrives whole in one chunk.
 - Earlier messages in a conversation are sent to Claude as a transcript in a single turn.
 - Stored responses are kept in memory (up to 1,000) and are lost when the server stops.
 
@@ -144,6 +145,7 @@ If `API_KEY` isn't set, the server accepts requests without a key, but only list
 | --- | --- |
 | `server.py` | The OpenAI-compatible API; the image's default command |
 | `claude_cli.py` | Runs the `claude` CLI and reads its output |
+| `tool_stub.py` | Shows a request's tools to the CLI, without running them |
 | `main.py` | Asks one question from the command line, without the API |
 | `Dockerfile` | Python, the Claude Code CLI and the apps |
 | `run.sh` | Builds the image and starts the server |

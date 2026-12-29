@@ -6,10 +6,10 @@
 #        CLAUDE_CODE_OAUTH_TOKEN=<the token it printed>
 #        API_KEY=<any password you make up; only server.py uses it>
 # 3. docker build -t claude-container .
-# 4. Run main.py:
-#        docker run --rm --env-file .env claude-container
-#    or run the Flask API in server.py, at http://localhost:8000:
-#        docker run --rm --env-file .env -p 127.0.0.1:8000:8000 claude-container python server.py
+# 4. Run the API in server.py, at http://localhost:8000:
+#        docker run --rm --env-file .env -p 127.0.0.1:8000:8000 claude-container
+#    or ask a single question with main.py:
+#        docker run --rm --env-file .env claude-container python main.py "your question"
 #
 # Secrets are passed at run time and never stored in the image. Keep .env private.
 
@@ -37,7 +37,7 @@ RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
     && rm /tmp/install.sh \
     && claude --version
 
-# main.py and the modules next to it. Only .py files, so .env is never copied.
+# The Python apps. Only .py files, so .env is never copied.
 COPY *.py ./
 
 # server.py must listen on all interfaces for Docker to reach it.
@@ -48,4 +48,4 @@ EXPOSE 8000
 # Lets `docker stop` and Ctrl+C shut Python down straight away.
 STOPSIGNAL SIGINT
 
-CMD ["python", "main.py"]
+CMD ["python", "server.py"]
